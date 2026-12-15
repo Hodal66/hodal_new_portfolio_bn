@@ -1,8 +1,10 @@
-import Meeting, { IMeeting } from '../models/meeting.model';
-import MeetingMessage from '../models/meetingMessage.model';
-import MeetingParticipant from '../models/meetingParticipant.model';
-import User from '../models/user.model';
-import { v4 as uuidv4 } from 'uuid';
+import { and, arrayContains, asc, desc, eq, inArray, or } from 'drizzle-orm';
+import { db, meetings, meetingMessages, meetingParticipants } from '../db';
+import { toDoc, toDocs, loadUsers } from '../db/serialize';
+import { getUserById } from './user.service';
+import crypto from 'crypto';
+import httpStatus from 'http-status';
+import ApiError from '../utils/ApiError';
 import { config } from '../config';
 import * as emailService from './email.service';
 import { createNotification } from './notification.service';
@@ -12,30 +14,46 @@ import logger from '../utils/logger';
  * Schedule a new meeting
  */
 export const scheduleMeeting = async (meetingData: any, hostId: string) => {
-  const meetingId = uuidv4();
-  const roomId = `room_${uuidv4().replace(/-/g, '').substring(0, 12)}`;
+  const startTime = new Date(meetingData?.startTime);
+  const endTime = new Date(meetingData?.endTime);
+  if (!meetingData?.title || isNaN(startTime.getTime()) || isNaN(endTime.getTime())) {
+    throw new ApiError(httpStatus.BAD_REQUEST, 'Title, start time and end time are required');
+  }
+
+  const meetingId = crypto.randomUUID();
+  const roomId = `room_${crypto.randomUUID().replace(/-/g, '').substring(0, 12)}`;
   const meetingLink = `${config.frontendUrl}/dashboard/meeting/${meetingId}`;
 
-  const meeting = await Meeting.create({
-    ...meetingData,
-    meetingId,
-    roomId,
-    meetingLink,
-    host: hostId,
-  });
+  const [row] = await db
+    .insert(meetings)
+    .values({
+      title: String(meetingData.title || '').trim(),
+      description: meetingData.description,
+      participants: Array.isArray(meetingData.participants) ? meetingData.participants.map(String) : [],
+      startTime,
+      endTime,
+      isRecordingEnabled: !!meetingData.isRecordingEnabled,
+      maxParticipants: Number(meetingData.maxParticipants) || 20,
+      meetingId,
+      roomId,
+      meetingLink,
+      host: String(hostId),
+    })
+    .returning();
+  const meeting = toDoc(row)!;
 
   // Notify participants
-  const sender = await User.findById(hostId);
+  const sender = await getUserById(String(hostId));
   for (const participantId of meeting.participants) {
-    const participant = await User.findById(participantId);
+    const participant = await getUserById(participantId);
     if (participant) {
       // Create notification
       await createNotification(
-        participantId.toString(),
+        participantId,
         'New Meeting Scheduled',
         `You have been invited to a meeting: ${meeting.title}`,
         'alert',
-        { meetingId: meeting._id, externalId: meetingId, roomId }
+        { meetingId: meeting.id, externalId: meetingId, roomId }
       );
 
       // Send email
@@ -67,98 +85,120 @@ export const scheduleMeeting = async (meetingData: any, hostId: string) => {
   return meeting;
 };
 
+type MeetingRow = typeof meetings.$inferSelect;
+
+/** Equivalent of `.populate('host', 'name email').populate('participants', 'name email')`. */
+const populateMeetings = async (rows: MeetingRow[]) => {
+  const userMap = await loadUsers(rows.flatMap((m) => [m.host, ...m.participants]), ['name', 'email']);
+  return toDocs(rows).map((m) => ({
+    ...m,
+    host: userMap.get(m.host) ?? null,
+    participants: m.participants.map((id) => userMap.get(id)).filter(Boolean),
+  }));
+};
+
+const involves = (userId: string) =>
+  or(eq(meetings.host, userId), arrayContains(meetings.participants, [userId]));
+
 /**
  * Get user's meetings
  */
 export const getUserMeetings = async (userId: string) => {
-  return Meeting.find({
-    $or: [{ host: userId }, { participants: userId }],
-  }).sort({ startTime: -1 }).populate('host', 'name email').populate('participants', 'name email');
+  const rows = await db.select().from(meetings).where(involves(userId)).orderBy(desc(meetings.startTime));
+  return populateMeetings(rows);
 };
 
 /**
  * Get meeting by its meetingId (UUID)
  */
 export const getMeetingByMeetingId = async (meetingId: string) => {
-  return Meeting.findOne({ meetingId })
-    .populate('host', 'name email')
-    .populate('participants', 'name email');
+  const rows = await db.select().from(meetings).where(eq(meetings.meetingId, meetingId)).limit(1);
+  const [meeting] = await populateMeetings(rows);
+  return meeting ?? null;
 };
 
 /**
- * Update meeting status
+ * Update meeting status (accepts the record id or the public meetingId)
  */
 export const updateMeetingStatus = async (meetingId: string, status: string) => {
-  return Meeting.findByIdAndUpdate(meetingId, { status }, { new: true });
+  const [row] = await db
+    .update(meetings)
+    .set({ status })
+    .where(or(eq(meetings.id, meetingId), eq(meetings.meetingId, meetingId)))
+    .returning();
+  return toDoc(row);
 };
 
 /**
  * Start a meeting (set status to active)
  */
 export const startMeeting = async (meetingId: string, hostId: string) => {
-  const meeting = await Meeting.findOne({ meetingId, host: hostId });
-  if (!meeting) return null;
-  meeting.status = 'active';
-  await meeting.save();
-  return meeting;
+  const [row] = await db
+    .update(meetings)
+    .set({ status: 'active' })
+    .where(and(eq(meetings.meetingId, meetingId), eq(meetings.host, hostId)))
+    .returning();
+  return toDoc(row);
 };
 
 /**
  * End a meeting (set status to completed)
  */
 export const endMeeting = async (meetingId: string) => {
-  const meeting = await Meeting.findOne({ meetingId });
-  if (!meeting) return null;
-  meeting.status = 'completed';
-  await meeting.save();
+  const [row] = await db
+    .update(meetings)
+    .set({ status: 'completed' })
+    .where(eq(meetings.meetingId, meetingId))
+    .returning();
+  if (!row) return null;
 
   // Mark all active participants as left
-  await MeetingParticipant.updateMany(
-    { meetingId, isActive: true },
-    { isActive: false, leftAt: new Date() }
-  );
+  await db
+    .update(meetingParticipants)
+    .set({ isActive: false, leftAt: new Date() })
+    .where(and(eq(meetingParticipants.meetingId, meetingId), eq(meetingParticipants.isActive, true)));
 
-  return meeting;
+  return toDoc(row);
 };
 
 /**
  * Join meeting - create or update participant record
  */
 export const joinMeeting = async (meetingId: string, userId: string) => {
-  const existing = await MeetingParticipant.findOne({ meetingId, userId });
-  if (existing) {
-    existing.isActive = true;
-    existing.joinedAt = new Date();
-    existing.leftAt = undefined;
-    await existing.save();
-    return existing;
-  }
-
-  return MeetingParticipant.create({
-    meetingId,
-    userId,
-    joinedAt: new Date(),
-    isActive: true,
-  });
+  const now = new Date();
+  const [row] = await db
+    .insert(meetingParticipants)
+    .values({ meetingId, userId, joinedAt: now, isActive: true })
+    .onConflictDoUpdate({
+      target: [meetingParticipants.meetingId, meetingParticipants.userId],
+      set: { isActive: true, joinedAt: now, leftAt: null },
+    })
+    .returning();
+  return toDoc(row);
 };
 
 /**
  * Leave meeting
  */
 export const leaveMeeting = async (meetingId: string, userId: string) => {
-  return MeetingParticipant.findOneAndUpdate(
-    { meetingId, userId },
-    { isActive: false, leftAt: new Date(), hasRaisedHand: false },
-    { new: true }
-  );
+  const [row] = await db
+    .update(meetingParticipants)
+    .set({ isActive: false, leftAt: new Date(), hasRaisedHand: false })
+    .where(and(eq(meetingParticipants.meetingId, meetingId), eq(meetingParticipants.userId, userId)))
+    .returning();
+  return toDoc(row);
 };
 
 /**
- * Get active participants in a meeting
+ * Get active participants in a meeting (userId populated with name/email)
  */
 export const getActiveParticipants = async (meetingId: string) => {
-  return MeetingParticipant.find({ meetingId, isActive: true })
-    .populate('userId', 'name email');
+  const rows = await db
+    .select()
+    .from(meetingParticipants)
+    .where(and(eq(meetingParticipants.meetingId, meetingId), eq(meetingParticipants.isActive, true)));
+  const userMap = await loadUsers(rows.map((r) => r.userId), ['name', 'email']);
+  return toDocs(rows).map((r) => ({ ...r, userId: userMap.get(r.userId) ?? r.userId }));
 };
 
 /**
@@ -169,11 +209,19 @@ export const updateParticipantState = async (
   userId: string,
   update: Partial<{ isMuted: boolean; isCameraOff: boolean; isScreenSharing: boolean; hasRaisedHand: boolean }>
 ) => {
-  return MeetingParticipant.findOneAndUpdate(
-    { meetingId, userId },
-    update,
-    { new: true }
-  );
+  const [row] = await db
+    .update(meetingParticipants)
+    .set(update)
+    .where(and(eq(meetingParticipants.meetingId, meetingId), eq(meetingParticipants.userId, userId)))
+    .returning();
+  return toDoc(row);
+};
+
+type MeetingMessageRow = typeof meetingMessages.$inferSelect;
+
+const populateSenders = async (rows: MeetingMessageRow[]) => {
+  const userMap = await loadUsers(rows.map((r) => r.sender), ['name', 'email']);
+  return toDocs(rows).map((r) => ({ ...r, sender: userMap.get(r.sender) ?? r.sender }));
 };
 
 /**
@@ -187,63 +235,55 @@ export const saveMeetingMessage = async (
   fileUrl?: string,
   fileName?: string
 ) => {
-  const message = await MeetingMessage.create({
-    meetingId,
-    sender: senderId,
-    content,
-    type,
-    fileUrl,
-    fileName,
-  });
-  return message.populate('sender', 'name email');
+  const [row] = await db
+    .insert(meetingMessages)
+    .values({ meetingId, sender: senderId, content, type: type || 'text', fileUrl, fileName })
+    .returning();
+  const [populated] = await populateSenders([row]);
+  return populated;
 };
 
 /**
  * Get meeting chat messages
  */
 export const getMeetingMessages = async (meetingId: string, limit = 100, skip = 0) => {
-  return MeetingMessage.find({ meetingId })
-    .sort({ createdAt: 1 })
-    .skip(skip)
-    .limit(limit)
-    .populate('sender', 'name email');
+  const rows = await db
+    .select()
+    .from(meetingMessages)
+    .where(eq(meetingMessages.meetingId, meetingId))
+    .orderBy(asc(meetingMessages.createdAt))
+    .offset(skip)
+    .limit(limit);
+  return populateSenders(rows);
 };
 
 /**
  * Check if a user is authorized to join a meeting
  */
 export const isUserAuthorizedForMeeting = async (meetingId: string, userId: string): Promise<boolean> => {
-  const meeting = await Meeting.findOne({ meetingId });
+  const [meeting] = await db.select().from(meetings).where(eq(meetings.meetingId, meetingId)).limit(1);
   if (!meeting) return false;
-  
-  const hostMatch = meeting.host.toString() === userId;
-  const participantMatch = meeting.participants.some(
-    (p: any) => p.toString() === userId
-  );
-  
-  return hostMatch || participantMatch;
+  return meeting.host === userId || meeting.participants.includes(userId);
 };
 
 /**
- * Get meeting history with participant count
+ * Get meeting history
  */
 export const getMeetingHistory = async (userId: string, limit = 20, skip = 0) => {
-  return Meeting.find({
-    $or: [{ host: userId }, { participants: userId }],
-    status: { $in: ['completed', 'cancelled'] },
-  })
-    .sort({ startTime: -1 })
-    .skip(skip)
-    .limit(limit)
-    .populate('host', 'name email')
-    .populate('participants', 'name email');
+  const rows = await db
+    .select()
+    .from(meetings)
+    .where(and(involves(userId), inArray(meetings.status, ['completed', 'cancelled'])))
+    .orderBy(desc(meetings.startTime))
+    .offset(skip)
+    .limit(limit);
+  return populateMeetings(rows);
 };
 
 /**
  * Get all active meetings (admin)
  */
 export const getActiveMeetings = async () => {
-  return Meeting.find({ status: 'active' })
-    .populate('host', 'name email')
-    .populate('participants', 'name email');
+  const rows = await db.select().from(meetings).where(eq(meetings.status, 'active'));
+  return populateMeetings(rows);
 };

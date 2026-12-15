@@ -1,7 +1,19 @@
 import crypto from 'crypto';
 import bcrypt from 'bcrypt';
 import httpStatus from 'http-status';
-import Otp, { OtpPurpose, IOtp } from '../models/otp.model';
+import { and, desc, eq, gt, gte, lte, sql } from 'drizzle-orm';
+import { db, otps } from '../db';
+
+export enum OtpPurpose {
+  EMAIL_VERIFICATION = 'emailVerification',
+  PASSWORD_RESET = 'passwordReset',
+}
+
+export type IOtp = typeof otps.$inferSelect;
+
+const saveOtp = async (doc: IOtp) => {
+  await db.update(otps).set({ attempts: doc.attempts, used: doc.used }).where(eq(otps.id, doc.id));
+};
 import ApiError from '../utils/ApiError';
 import logger from '../utils/logger';
 
@@ -59,11 +71,10 @@ export const createOtp = async (email: string, purpose: OtpPurpose): Promise<str
   const cooldownCutoff = new Date(now.getTime() - OTP_COOLDOWN_SECONDS * 1000);
 
   // ── Rate limit: max N requests per hour ──
-  const recentCount = await Otp.countDocuments({
-    email: normalizedEmail,
-    purpose,
-    createdAt: { $gte: oneHourAgo },
-  });
+  const [{ recentCount }] = await db
+    .select({ recentCount: sql<number>`count(*)::int` })
+    .from(otps)
+    .where(and(eq(otps.email, normalizedEmail), eq(otps.purpose, purpose), gte(otps.createdAt, oneHourAgo)));
 
   if (recentCount >= MAX_RESENDS_PER_HOUR) {
     logger.warn(`OTP rate limit reached for ${normalizedEmail} (${purpose})`);
@@ -74,12 +85,18 @@ export const createOtp = async (email: string, purpose: OtpPurpose): Promise<str
   }
 
   // ── Cooldown: prevent hammering within 60 seconds ──
-  const recentOtp = await Otp.findOne({
-    email: normalizedEmail,
-    purpose,
-    createdAt: { $gte: cooldownCutoff },
-    used: false,
-  });
+  const [recentOtp] = await db
+    .select()
+    .from(otps)
+    .where(
+      and(
+        eq(otps.email, normalizedEmail),
+        eq(otps.purpose, purpose),
+        gte(otps.createdAt, cooldownCutoff),
+        eq(otps.used, false)
+      )
+    )
+    .limit(1);
 
   if (recentOtp) {
     const secondsLeft = Math.ceil(
@@ -93,12 +110,13 @@ export const createOtp = async (email: string, purpose: OtpPurpose): Promise<str
   }
 
   // ── Invalidate all existing unused OTPs for this email+purpose ──
-  const invalidated = await Otp.updateMany(
-    { email: normalizedEmail, purpose, used: false },
-    { $set: { used: true } }
-  );
-  if (invalidated.modifiedCount > 0) {
-    logger.debug(`Invalidated ${invalidated.modifiedCount} previous OTP(s) for ${normalizedEmail}`);
+  const invalidated = await db
+    .update(otps)
+    .set({ used: true })
+    .where(and(eq(otps.email, normalizedEmail), eq(otps.purpose, purpose), eq(otps.used, false)))
+    .returning({ id: otps.id });
+  if (invalidated.length > 0) {
+    logger.debug(`Invalidated ${invalidated.length} previous OTP(s) for ${normalizedEmail}`);
   }
 
   // ── Generate and store the new OTP ──
@@ -106,7 +124,7 @@ export const createOtp = async (email: string, purpose: OtpPurpose): Promise<str
   const otpHash = await hashOtp(plainOtp);
   const expiresAt = new Date(now.getTime() + OTP_EXPIRY_MINUTES * 60 * 1000);
 
-  await Otp.create({
+  await db.insert(otps).values({
     email: normalizedEmail,
     otpHash,
     purpose,
@@ -144,26 +162,39 @@ export const verifyOtp = async (
   const normalizedEmail = email.toLowerCase().trim();
 
   // Find the most recent unused, non-expired OTP
-  const otpDoc = await Otp.findOne({
-    email: normalizedEmail,
-    purpose,
-    used: false,
-    expiresAt: { $gt: new Date() },
-  }).sort({ createdAt: -1 });
+  const [otpDoc] = await db
+    .select()
+    .from(otps)
+    .where(
+      and(
+        eq(otps.email, normalizedEmail),
+        eq(otps.purpose, purpose),
+        eq(otps.used, false),
+        gt(otps.expiresAt, new Date())
+      )
+    )
+    .orderBy(desc(otps.createdAt))
+    .limit(1);
 
   if (!otpDoc) {
     // Check if there is an expired OTP — gives a more specific message
-    const expiredOtp = await Otp.findOne({
-      email: normalizedEmail,
-      purpose,
-      used: false,
-      expiresAt: { $lte: new Date() },
-    });
+    const [expiredOtp] = await db
+      .select()
+      .from(otps)
+      .where(
+        and(
+          eq(otps.email, normalizedEmail),
+          eq(otps.purpose, purpose),
+          eq(otps.used, false),
+          lte(otps.expiresAt, new Date())
+        )
+      )
+      .limit(1);
 
     if (expiredOtp) {
       // Mark it used so it doesn't accumulate
       expiredOtp.used = true;
-      await expiredOtp.save();
+      await saveOtp(expiredOtp);
       throw new ApiError(
         httpStatus.BAD_REQUEST,
         'Your OTP has expired. Please request a new one.'
@@ -179,7 +210,7 @@ export const verifyOtp = async (
   // ── Check attempt limit BEFORE doing the hash compare ──
   if (otpDoc.attempts >= MAX_VERIFICATION_ATTEMPTS) {
     otpDoc.used = true; // Burn this OTP — too many attempts
-    await otpDoc.save();
+    await saveOtp(otpDoc);
     logger.warn(`OTP burned (max attempts) for ${normalizedEmail} (${purpose})`);
     throw new ApiError(
       httpStatus.TOO_MANY_REQUESTS,
@@ -189,7 +220,7 @@ export const verifyOtp = async (
 
   // ── Increment attempt BEFORE the hash check (prevents timing-based enumeration) ──
   otpDoc.attempts += 1;
-  await otpDoc.save();
+  await saveOtp(otpDoc);
 
   // ── Constant-time hash comparison ──
   const isValid = await verifyOtpHash(otp, otpDoc.otpHash);
@@ -209,7 +240,7 @@ export const verifyOtp = async (
 
   // ── Mark as used immediately (single-use enforcement) ──
   otpDoc.used = true;
-  await otpDoc.save();
+  await saveOtp(otpDoc);
 
   logger.info(`OTP verified successfully for ${normalizedEmail} (${purpose})`);
   return otpDoc;
@@ -236,8 +267,8 @@ export const invalidateAllOtps = async (
   purpose: OtpPurpose
 ): Promise<void> => {
   const normalizedEmail = email.toLowerCase().trim();
-  await Otp.updateMany(
-    { email: normalizedEmail, purpose, used: false },
-    { $set: { used: true } }
-  );
+  await db
+    .update(otps)
+    .set({ used: true })
+    .where(and(eq(otps.email, normalizedEmail), eq(otps.purpose, purpose), eq(otps.used, false)));
 };

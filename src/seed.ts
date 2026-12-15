@@ -1,6 +1,8 @@
-import mongoose from 'mongoose';
-import { config as envConfig } from './config';
-import Project from './models/project.model';
+/**
+ * Replaces all projects with the portfolio's built-in project list.
+ * Usage: npm run db:seed   (DESTRUCTIVE: deletes existing projects first)
+ */
+import { db, pool, projects as projectsTable } from './db';
 
 // We inline the hardcoded data here to simplify the seed script and not have to handle
 // transpiling/importing the JS file directly from a separate ES module project.
@@ -300,16 +302,14 @@ const projects = [
 
 const seedData = async () => {
   try {
-    await mongoose.connect(envConfig.mongoose.url);
-    console.log('Connected to target database.');
+    await db.delete(projectsTable);
+    console.log('Cleared existing projects.');
 
-    await Project.deleteMany({});
-    console.log('Cleared existing projects from the Project collection.');
-
-    await Project.insertMany(projects);
-    console.log('Successfully inserted all legacy projects into the MongoDB collection.');
+    await db.insert(projectsTable).values(projects as any);
+    console.log(`Inserted ${projects.length} projects.`);
 
     console.log('Seed executed successfully!');
+    await pool.end();
     process.exit(0);
   } catch (error) {
     console.error('Error seeding data:', error);

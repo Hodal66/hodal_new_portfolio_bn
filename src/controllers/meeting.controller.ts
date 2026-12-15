@@ -8,7 +8,7 @@ import ApiError from '../utils/ApiError';
  * Schedule a meeting
  */
 export const scheduleMeeting = catchAsync(async (req, res) => {
-  const hostId = (req as any).user._id;
+  const hostId = (req as any).user.id;
   const meeting = await meetingService.scheduleMeeting(req.body, hostId);
   res.status(httpStatus.CREATED).send(meeting);
 });
@@ -17,7 +17,7 @@ export const scheduleMeeting = catchAsync(async (req, res) => {
  * Get meetings for current user
  */
 export const getMyMeetings = catchAsync(async (req, res) => {
-  const userId = (req as any).user._id;
+  const userId = (req as any).user.id;
   const meetings = await meetingService.getUserMeetings(userId);
   res.send(meetings);
 });
@@ -44,7 +44,7 @@ export const updateStatus = catchAsync(async (req, res) => {
  * Join a meeting
  */
 export const joinMeeting = catchAsync(async (req, res) => {
-  const userId = (req as any).user._id.toString();
+  const userId = (req as any).user.id;
   const { meetingId } = req.params;
 
   // Authorization check
@@ -61,7 +61,7 @@ export const joinMeeting = catchAsync(async (req, res) => {
  * Leave a meeting
  */
 export const leaveMeeting = catchAsync(async (req, res) => {
-  const userId = (req as any).user._id.toString();
+  const userId = (req as any).user.id;
   const { meetingId } = req.params;
   const participant = await meetingService.leaveMeeting(meetingId, userId);
   res.send(participant);
@@ -90,7 +90,7 @@ export const getMeetingMessages = catchAsync(async (req, res) => {
  * Send chat message in meeting
  */
 export const sendMeetingMessage = catchAsync(async (req, res) => {
-  const userId = (req as any).user._id.toString();
+  const userId = (req as any).user.id;
   const { meetingId } = req.params;
   const { content, type, fileUrl, fileName } = req.body;
   const message = await meetingService.saveMeetingMessage(
@@ -111,7 +111,7 @@ export const getActiveMeetings = catchAsync(async (req, res) => {
  * Get meeting history
  */
 export const getMeetingHistory = catchAsync(async (req, res) => {
-  const userId = (req as any).user._id.toString();
+  const userId = (req as any).user.id;
   const limit = parseInt(req.query.limit as string) || 20;
   const skip = parseInt(req.query.skip as string) || 0;
   const meetings = await meetingService.getMeetingHistory(userId, limit, skip);

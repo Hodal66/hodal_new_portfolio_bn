@@ -39,7 +39,7 @@ export const getAdminContactMessages = catchAsync(async (req, res) => {
  * Admin update contact message status (read/archived)
  */
 export const updateContactStatus = catchAsync(async (req, res) => {
-  const message = await contactService.updateContactMessageStatus(req.params.id, req.body.status);
+  const message = await contactService.updateContactMessageStatus(String(req.params.id), req.body.status);
   if (!message) throw new ApiError(httpStatus.NOT_FOUND, 'Message not found');
   res.send(message);
 });
@@ -48,7 +48,7 @@ export const updateContactStatus = catchAsync(async (req, res) => {
  * User/Admin - Get conversations list (Inbox)
  */
 export const getInboxes = catchAsync(async (req, res) => {
-  const result = await messageService.getUserConversations((req as any).user._id);
+  const result = await messageService.getUserConversations((req as any).user.id);
   res.send(result);
 });
 
@@ -57,7 +57,7 @@ export const getInboxes = catchAsync(async (req, res) => {
  */
 export const startConversation = catchAsync(async (req, res) => {
   const { recipientId } = req.body;
-  const userId = (req as any).user._id;
+  const userId = (req as any).user.id;
 
   const conversation = await messageService.getOrCreateConversation(userId, recipientId);
   res.status(httpStatus.CREATED).send(conversation);
@@ -68,7 +68,7 @@ export const startConversation = catchAsync(async (req, res) => {
  */
 export const sendNewMessage = catchAsync(async (req, res) => {
   const { conversationId, content, recipientId, attachments } = req.body;
-  const userId = (req as any).user._id;
+  const userId = (req as any).user.id;
 
   let targetConversationId = conversationId;
 
@@ -91,7 +91,7 @@ export const sendNewMessage = catchAsync(async (req, res) => {
  */
 export const markAsRead = catchAsync(async (req, res) => {
   const { conversationId } = req.params;
-  const userId = (req as any).user._id;
+  const userId = (req as any).user.id;
 
   await messageService.markConversationAsRead(conversationId, userId);
   res.status(httpStatus.NO_CONTENT).send();
@@ -102,7 +102,7 @@ export const markAsRead = catchAsync(async (req, res) => {
  */
 export const uploadFile = catchAsync(async (req: any, res: Response) => {
   if (!req.file) throw new ApiError(httpStatus.BAD_REQUEST, 'No file uploaded');
-  const userId = req.user._id;
+  const userId = req.user.id;
   const mime = req.file.mimetype;
   let category: 'image' | 'document' | 'video' | 'audio' | 'other' = 'other';
   if (mime.startsWith('image/')) category = 'image';
@@ -130,7 +130,7 @@ export const getConversationDetails = catchAsync(async (req, res) => {
  * User - Fetch notifications
  */
 export const getNotifications = catchAsync(async (req, res) => {
-  const result = await notificationService.getUnreadNotifications((req as any).user._id);
+  const result = await notificationService.getUnreadNotifications((req as any).user.id);
   res.send(result);
 });
 
@@ -138,7 +138,7 @@ export const getNotifications = catchAsync(async (req, res) => {
  * User - Mark notification as read
  */
 export const markNotificationRead = catchAsync(async (req, res) => {
-  const result = await notificationService.markAsRead(req.params.id, (req as any).user._id);
+  const result = await notificationService.markAsRead(req.params.id, (req as any).user.id);
   if (!result) throw new ApiError(httpStatus.NOT_FOUND, 'Notification not found');
   res.send(result);
 });

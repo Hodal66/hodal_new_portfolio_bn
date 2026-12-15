@@ -8,7 +8,7 @@ import logger from './logger';
  */
 
 const redis = new Redis(config.redis.url || 'redis://localhost:6379', {
-  maxRetriesPerRequest: null,
+  maxRetriesPerRequest: 3,
   retryStrategy: (times) => {
     const delay = Math.min(times * 50, 2000);
     return delay;

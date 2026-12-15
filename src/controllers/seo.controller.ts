@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import httpStatus from 'http-status';
-import Project, { IProject } from '../models/project.model';
+import { listProjectSlugs } from '../services/project.service';
 import { config } from '../config';
 
 /**
@@ -8,9 +8,9 @@ import { config } from '../config';
  */
 export const getSitemap = async (_req: Request, res: Response) => {
   try {
-    const projects = await Project.find({}, 'slug updatedAt').sort({ updatedAt: -1 });
+    const projects = await listProjectSlugs();
     
-    const baseUrl = config.frontendUrl || 'https://hodaltech.space';
+    const baseUrl = config.frontendUrl;
     const lastMod = new Date().toISOString().split('T')[0];
 
     let sitemap = `<?xml version="1.0" encoding="UTF-8"?>
@@ -30,7 +30,7 @@ export const getSitemap = async (_req: Request, res: Response) => {
   </url>`;
 
     // Case Studies / Projects
-    projects.forEach((project: IProject) => {
+    projects.forEach((project) => {
       const projectDate = project.updatedAt ? new Date(project.updatedAt).toISOString().split('T')[0] : lastMod;
       sitemap += `
   <url>
@@ -54,7 +54,7 @@ export const getSitemap = async (_req: Request, res: Response) => {
  * Serve robots.txt to guide search engine crawlers.
  */
 export const getRobots = (_req: Request, res: Response) => {
-  const baseUrl = config.frontendUrl || 'https://hodaltech.space';
+  const baseUrl = config.frontendUrl;
   
   const robots = `# https://www.robotstxt.org/robotstxt.html
 User-agent: *
@@ -73,7 +73,6 @@ Disallow: /reset-password
 
 # Sitemap Location
 Sitemap: ${baseUrl}/sitemap.xml
-Sitemap: ${config.mongoose.url ? config.mongoose.url.replace('/v1', '') : ''}/v1/seo/sitemap.xml
 `;
 
   res.header('Content-Type', 'text/plain');

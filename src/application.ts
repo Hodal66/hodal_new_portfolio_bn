@@ -10,16 +10,20 @@ import { expressMiddleware } from '@apollo/server/express4';
 import { ApolloServerPluginDrainHttpServer } from '@apollo/server/plugin/drainHttpServer';
 import http from 'http';
 import bodyParser from 'body-parser';
+import { isAllowedOrigin } from './utils/origins';
 
 import { config } from './config';
 import routes from './routes/v1';
 import { errorConverter, errorHandler } from './middlewares/error';
 import { schema } from './graphql';
-import { auth } from './middlewares/auth';
+import { optionalAuth } from './middlewares/auth';
 import logger from './utils/logger';
 
 const app: Application = express();
 const httpServer = http.createServer(app);
+
+// Behind Vercel's proxy: use X-Forwarded-For for req.ip (rate limits, activity logs)
+app.set('trust proxy', 1);
 
 // ────────────────────────────── Apollo Server 4 Setup ──────────────────────────────
 
@@ -55,34 +59,12 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 app.use(compression());
 
-const allowedOrigins = [
-  config.frontendUrl,
-  'https://www.hodaltech.space',
-  'https://hodal-new-portfolio.onrender.com', // Potential fallback
-  'https://hodal-new-portfolio-bn.onrender.com'
-];
-
-if (config.env === 'development') {
-  ['http://localhost:3000', 'http://localhost:3001', 'http://localhost:5173', 'http://localhost:5174'].forEach((o) => {
-    if (!allowedOrigins.includes(o)) allowedOrigins.push(o);
-  });
-}
-
 app.use(cors({
   origin: (origin, callback) => {
+    // Non-browser clients (curl, server-to-server) send no Origin header
     if (!origin) return callback(null, true);
-    
-    // Check if origin is allowed or matches our authorized patterns
-    const isAllowed = allowedOrigins.includes(origin) || 
-                      origin.endsWith('.onrender.com') ||
-                      origin.endsWith('.hodaltech.space');
-                      
-    if (isAllowed) {
-      callback(null, true);
-    } else {
-      // Don't throw a new Error to avoid 500 status on preflight
-      callback(null, false);
-    }
+    // Unknown origins get no CORS headers (no error, so preflights don't 500)
+    callback(null, isAllowedOrigin(origin));
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
@@ -138,18 +120,29 @@ app.get('/robots.txt', seoController.getRobots);
 app.use('/v1', routes);
 
 // ──────────────────────────── GraphQL (Apollo 4) ────────────────────────────
-// Note: apolloServer.start() MUST be called before this middleware is used.
-// This is handled in server.ts for standalone and vercel.json for hosting.
-export const mountGraphQL = async () => {
-  app.use(
-    '/graphql',
-    auth,
-    bodyParser.json(),
-    expressMiddleware(apolloServer, {
-      context: async ({ req }) => ({ user: (req as any).user }),
-    })
-  );
+// Apollo must be started before its middleware is created. On Vercel there is no
+// startup hook, so it starts on the first /graphql request and is reused after that.
+let graphqlHandler: express.RequestHandler | null = null;
+let graphqlStarting: Promise<express.RequestHandler> | null = null;
+
+const getGraphqlHandler = () => {
+  if (graphqlHandler) return Promise.resolve(graphqlHandler);
+  if (!graphqlStarting) {
+    graphqlStarting = apolloServer.start().then(() => {
+      graphqlHandler = expressMiddleware(apolloServer, {
+        context: async ({ req }) => ({ user: (req as any).user }),
+      }) as unknown as express.RequestHandler;
+      return graphqlHandler;
+    });
+  }
+  return graphqlStarting;
 };
+
+app.use('/graphql', optionalAuth, bodyParser.json(), (req: Request, res: Response, next: NextFunction) => {
+  getGraphqlHandler()
+    .then((handler) => handler(req, res, next))
+    .catch(next);
+});
 
 // 404 handler
 app.use((_req: Request, res: Response) => {
@@ -160,4 +153,4 @@ app.use(errorConverter);
 app.use(errorHandler);
 
 export default app;
-export { httpServer };
+export { app, httpServer };

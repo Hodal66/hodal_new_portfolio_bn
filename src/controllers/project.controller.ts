@@ -85,9 +85,9 @@ export const getProjects = catchAsync(async (req: Request, res: Response) => {
     featured: req.query.featured === 'true' ? true : undefined,
   };
 
-  const filter: any = {};
+  const filter: { featured?: boolean; category?: string } = {};
   if (options.featured !== undefined) filter.featured = options.featured;
-  if (req.query.category) filter.category = req.query.category;
+  if (req.query.category) filter.category = String(req.query.category);
 
   const result = await projectService.queryProjects(filter, options);
   res.send(result);
@@ -96,11 +96,8 @@ export const getProjects = catchAsync(async (req: Request, res: Response) => {
 export const getProject = catchAsync(async (req: Request, res: Response) => {
   const { projectId } = req.params;
 
-  // Support lookup by MongoDB _id OR by slug
-  let project = null;
-  if (projectId.match(/^[a-f\d]{24}$/i)) {
-    project = await projectService.getProjectById(projectId);
-  }
+  // Support lookup by id OR by slug
+  let project = await projectService.getProjectById(projectId);
   if (!project) {
     project = await projectService.getProjectBySlug(projectId);
   }
@@ -129,7 +126,7 @@ export const deleteProject = catchAsync(async (req: Request, res: Response) => {
     );
   }
 
-  await project.deleteOne();
+  await projectService.deleteProjectById(project._id);
   res.status(httpStatus.NO_CONTENT).send();
 });
 
@@ -159,7 +156,7 @@ export const uploadProjectImage = catchAsync(async (req: any, res: Response) => 
 
   // If marking as featured, unmark all others
   const updatedImages = (project.images || []).map((img: any) => ({
-    ...img.toObject(),
+    ...img,
     isFeatured: isFeatured ? false : img.isFeatured,
   }));
 
@@ -240,8 +237,7 @@ export const setFeaturedImage = catchAsync(async (req: any, res: Response) => {
   const publicId = Buffer.from(req.params.publicId64, 'base64').toString('utf-8');
 
   const updatedImages = (project.images || []).map((img: any) => {
-    const obj = img.toObject ? img.toObject() : { ...img };
-    return { ...obj, isFeatured: img.publicId === publicId };
+    return { ...img, isFeatured: img.publicId === publicId };
   });
 
   const featured = updatedImages.find((img: any) => img.isFeatured);
