@@ -14,19 +14,16 @@ as environment variables.
 3. **Add Upstash for Redis** the same way. This sets `REDIS_URL` / `KV_URL`.
 4. **Add the other variables** from `.env.example` (JWT secrets, email, Cloudinary,
    SendGrid, `FRONTEND_URL`).
-5. **Create the tables**: pull the env locally and run the migrations.
-   ```bash
-   vercel env pull .env
-   npm ci
-   npm run db:migrate
-   ```
+5. **Tables are created automatically.** Every deploy runs `npm run vercel-build`, which
+   applies the migrations in `drizzle/`, adds the starter projects if the projects table is
+   empty, and creates the admin user if `ADMIN_EMAIL` and `ADMIN_PASSWORD` are set and that
+   user doesn't exist yet. It never deletes data. To run the same thing by hand:
+   `vercel env pull .env && npm ci && npm run db:setup`.
 6. **Copy the old data** (optional, from MongoDB):
    ```bash
    MONGODB_URI='mongodb+srv://...' npm run db:import-mongo -- --dry-run   # counts only
    MONGODB_URI='mongodb+srv://...' npm run db:import-mongo
    ```
-   Or start fresh: `npm run db:seed` (projects) and
-   `ADMIN_EMAIL=... ADMIN_PASSWORD=... npm run db:seed-admin`.
 7. **Domain**: Project > Settings > Domains > add `hodalmuheto.zebracode.app`.
    zebracode.app's DNS is at Hostinger, so add this record there:
    `CNAME  hodalmuheto  cname.vercel-dns.com`
@@ -35,8 +32,8 @@ as environment variables.
 
 ## Changing the schema
 
-Edit `src/db/schema.ts`, then `npm run db:generate` (writes SQL to `drizzle/`), commit it,
-and run `npm run db:migrate` against each database.
+Edit `src/db/schema.ts`, then `npm run db:generate` (writes SQL to `drizzle/`), commit it.
+The next deploy applies it (or run `npm run db:migrate` by hand).
 
 ## Realtime (Socket.IO)
 
