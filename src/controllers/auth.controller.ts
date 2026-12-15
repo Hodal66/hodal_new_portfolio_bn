@@ -1,14 +1,21 @@
 import httpStatus from 'http-status';
 import { Request, Response } from 'express';
 import crypto from 'crypto';
-import { createUser } from '../services/user.service';
+import { createUser, getUserByEmail, getUserById, setUserFields } from '../services/user.service';
 import { loginUserWithEmailAndPassword } from '../services/auth.service';
-import { generateAuthTokens, generateResetPasswordToken, verifyToken, blacklistUserTokens } from '../services/token.service';
+import {
+  generateAuthTokens,
+  generateResetPasswordToken,
+  verifyToken,
+  blacklistUserTokens,
+  blacklistToken,
+  findToken,
+  TokenType,
+} from '../services/token.service';
 import catchAsync from '../utils/catchAsync';
 import { sendRegistrationEmail, sendAdminNotification, sendOtpEmail, sendPasswordResetOtpEmail, logOtpForDev } from '../services/email.service';
-import Notification from '../models/notification.model';
-import Token, { TokenType } from '../models/token.model';
-import User from '../models/user.model';
+import { db, notifications } from '../db';
+import { toDoc } from '../db/serialize';
 import ApiError from '../utils/ApiError';
 import logger from '../utils/logger';
 import { config } from '../config';
@@ -16,11 +23,7 @@ import redis from '../utils/redis';
 
 /** ──────────────────────── Helpers ──────────────────────── */
 
-const sanitizeUser = (user: any) => {
-  const obj = user.toObject ? user.toObject() : { ...user };
-  delete obj.password;
-  return obj;
-};
+const sanitizeUser = (user: any) => toDoc(user);
 
 /**
  * Professional OTP Generator & Redis Storer.
@@ -48,11 +51,13 @@ export const register = catchAsync(async (req: Request, res: Response) => {
   sendOtpEmail(user.email, user.name, otp).catch(e => logger.error('OTP Email Fail', e));
   sendAdminNotification(user.email, user.name).catch(e => logger.error('Admin Alert Fail', e));
   
-  Notification.create({
-    title: 'New User Registration',
-    message: `${user.name} (${user.email}) initiated registration.`,
-    type: 'newUser',
-  }).catch(() => {});
+  db.insert(notifications)
+    .values({
+      title: 'New User Registration',
+      message: `${user.name} (${user.email}) initiated registration.`,
+      type: 'newUser',
+    })
+    .catch(() => {});
 
   res.status(httpStatus.CREATED).json({
     message: 'Entity initialized. Security token dispatched to email ecosystem.',
@@ -76,15 +81,13 @@ export const verifyRegistrationOtp = catchAsync(async (req: Request, res: Respon
   // Success: Burn the OTP
   await redis.del(key);
 
-  const user = await User.findOne({ email: email.toLowerCase().trim() });
-  if (!user) throw new ApiError(httpStatus.NOT_FOUND, 'Entity not found in cryptovault.');
-  
-  user.status = 'active';
-  user.isEmailVerified = true;
-  await user.save();
+  const existing = await getUserByEmail(email);
+  if (!existing) throw new ApiError(httpStatus.NOT_FOUND, 'Entity not found in cryptovault.');
+
+  const user = await setUserFields(existing.id, { status: 'active', isEmailVerified: true });
 
   const tokens = await generateAuthTokens(user);
-  sendRegistrationEmail(user.email, user.name).catch(() => {});
+  sendRegistrationEmail(user.email, user.name); // fire-and-forget; errors are logged inside
 
   res.json({ message: 'Identity verified. Access tokens granted.', user: sanitizeUser(user), tokens });
 });
@@ -110,7 +113,7 @@ export const login = catchAsync(async (req: Request, res: Response) => {
 
 export const forgotPassword = catchAsync(async (req: Request, res: Response) => {
   const { email } = req.body;
-  const user = await User.findOne({ email: email.toLowerCase().trim() });
+  const user = await getUserByEmail(email);
 
   // Safety: Always return 200, but only issue OTP if user exists
   if (user) {
@@ -132,36 +135,33 @@ export const verifyResetOtp = catchAsync(async (req: Request, res: Response) => 
   if (storedOtp !== otp) throw new ApiError(httpStatus.UNAUTHORIZED, 'Invalid recovery token.');
 
   await redis.del(key);
-  const user = await User.findOne({ email: email.toLowerCase().trim() });
+  const user = await getUserByEmail(email);
   if (!user) throw new ApiError(httpStatus.NOT_FOUND, 'User not found.');
 
-  const resetToken = await generateResetPasswordToken(user._id.toString());
+  const resetToken = await generateResetPasswordToken(user.id);
   res.json({ message: 'Recovery authorized.', resetToken });
 });
 
 export const resetPassword = catchAsync(async (req: Request, res: Response) => {
   const { resetToken, password } = req.body;
   const tokenDoc = await verifyToken(resetToken, TokenType.RESET_PASSWORD);
-  const user = await User.findById(tokenDoc.user);
-  
+  const user = await getUserById(tokenDoc.user);
+
   if (!user) throw new ApiError(httpStatus.UNAUTHORIZED, 'Identity verification failed.');
 
-  user.password = password;
-  await user.save();
-  
-  tokenDoc.blacklisted = true;
-  await tokenDoc.save();
-  await blacklistUserTokens(user._id.toString());
+  await setUserFields(user.id, { password });
+
+  await blacklistToken(tokenDoc.id);
+  await blacklistUserTokens(user.id);
 
   res.json({ message: 'Password overwrite successful. Access restored.' });
 });
 
 export const logout = catchAsync(async (req: Request, res: Response) => {
   const { refreshToken } = req.body;
-  const tokenDoc = await Token.findOne({ token: refreshToken, type: TokenType.REFRESH });
+  const tokenDoc = refreshToken ? await findToken(refreshToken, TokenType.REFRESH) : null;
   if (tokenDoc) {
-    tokenDoc.blacklisted = true;
-    await tokenDoc.save();
+    await blacklistToken(tokenDoc.id);
   }
   res.status(httpStatus.NO_CONTENT).send();
 });
@@ -169,18 +169,17 @@ export const logout = catchAsync(async (req: Request, res: Response) => {
 export const refreshTokens = catchAsync(async (req: Request, res: Response) => {
   const { refreshToken } = req.body;
   const tokenDoc = await verifyToken(refreshToken, TokenType.REFRESH);
-  const user = await User.findById(tokenDoc.user);
+  const user = await getUserById(tokenDoc.user);
   if (!user) throw new ApiError(httpStatus.UNAUTHORIZED, 'Invalid session.');
 
-  tokenDoc.blacklisted = true;
-  await tokenDoc.save();
+  await blacklistToken(tokenDoc.id);
   const tokens = await generateAuthTokens(user);
   res.send(tokens);
 });
 
 export const resendOtpHandler = catchAsync(async (req: Request, res: Response) => {
   const { email, purpose } = req.body;
-  const user = await User.findOne({ email: email.toLowerCase().trim() });
+  const user = await getUserByEmail(email);
   if (!user) return res.json({ message: 'Dispatched.' });
 
   const type = purpose === 'passwordReset' ? 'reset' : 'verify';

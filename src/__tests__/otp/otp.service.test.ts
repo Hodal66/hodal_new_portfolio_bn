@@ -35,7 +35,7 @@ describe('OTP Model Schema', () => {
   // These tests validate the schema structure without needing a DB connection
   it('should define the correct OTP purpose enum values', () => {
     // This imports the enum to verify it has the right values
-    const { OtpPurpose } = require('../../models/otp.model');
+    const { OtpPurpose } = require('../../services/otp.service');
     expect(OtpPurpose.EMAIL_VERIFICATION).toBe('emailVerification');
     expect(OtpPurpose.PASSWORD_RESET).toBe('passwordReset');
   });

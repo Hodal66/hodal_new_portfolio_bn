@@ -1,4 +1,3 @@
-import mongoose from 'mongoose';
 import httpStatus from 'http-status';
 import { Request, Response, NextFunction } from 'express';
 import { config } from '../config';
@@ -8,13 +7,18 @@ import logger from '../utils/logger';
 export const errorConverter = (err: any, req: Request, res: Response, next: NextFunction) => {
   let error = err;
   if (!(error instanceof ApiError)) {
-    // Handle Mongoose CastError (invalid ObjectId) as 400
-    if (error.name === 'CastError') {
-      error = new ApiError(httpStatus.BAD_REQUEST, 'Invalid ID format');
+    // Postgres errors can arrive directly or wrapped by Drizzle (err.cause)
+    const pgCode: string | undefined = error.code || error.cause?.code;
+    if (pgCode === '23505') {
+      error = new ApiError(httpStatus.CONFLICT, 'A record with this value already exists');
+    } else if (pgCode === '23503') {
+      error = new ApiError(httpStatus.BAD_REQUEST, 'Referenced record does not exist');
+    } else if (pgCode === '22P02' || pgCode === '22007' || pgCode === '22008') {
+      error = new ApiError(httpStatus.BAD_REQUEST, 'Invalid value format');
+    } else if (pgCode === '23502') {
+      error = new ApiError(httpStatus.BAD_REQUEST, 'A required field is missing');
     } else {
-      const statusCode =
-        error.statusCode ||
-        (error instanceof mongoose.Error ? httpStatus.BAD_REQUEST : httpStatus.INTERNAL_SERVER_ERROR);
+      const statusCode = error.statusCode || httpStatus.INTERNAL_SERVER_ERROR;
       const message = error.message || (httpStatus[statusCode as keyof typeof httpStatus] as string);
       error = new ApiError(statusCode, message, false, err.stack);
     }

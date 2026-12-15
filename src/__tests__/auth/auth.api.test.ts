@@ -6,14 +6,14 @@
  */
 
 import request from 'supertest';
-import mongoose from 'mongoose';
-import app from '../../app';
-import User from '../../models/user.model';
-import Otp from '../../models/otp.model';
-import Token from '../../models/token.model';
+import { eq } from 'drizzle-orm';
+import app from '../../application';
+import { db, pool, users, otps } from '../../db';
 
 // ─────────────── Test Configuration ───────────────
-const TEST_DB_URI = process.env.TEST_MONGODB_URI || process.env.MONGODB_URI || '';
+const TEST_DB_URI = process.env.TEST_DATABASE_URL || process.env.DATABASE_URL || '';
+let connected = false;
+const connection = { get readyState() { return connected ? 1 : 0; } };
 
 const testUser = {
   name: 'Test User',
@@ -25,31 +25,32 @@ const testUser = {
 describe('Auth API — OTP Registration Flow', () => {
   beforeAll(async () => {
     if (TEST_DB_URI) {
-      await mongoose.connect(TEST_DB_URI);
+      await pool.query('select 1');
+      connected = true;
     }
   });
 
   afterAll(async () => {
     // Cleanup
-    if (mongoose.connection.readyState === 1) {
-      await User.deleteMany({ email: testUser.email });
-      await Otp.deleteMany({ email: testUser.email });
-      await Token.deleteMany({});
-      await mongoose.disconnect();
+    if (connected) {
+      // Deleting the user also deletes its tokens (ON DELETE CASCADE)
+      await db.delete(users).where(eq(users.email, testUser.email));
+      await db.delete(otps).where(eq(otps.email, testUser.email));
+      await pool.end();
     }
   });
 
   beforeEach(async () => {
-    if (mongoose.connection.readyState === 1) {
-      await User.deleteMany({ email: testUser.email });
-      await Otp.deleteMany({ email: testUser.email });
+    if (connected) {
+      await db.delete(users).where(eq(users.email, testUser.email));
+      await db.delete(otps).where(eq(otps.email, testUser.email));
     }
   });
 
   // ─────────── Registration Tests ───────────
   describe('POST /v1/auth/register', () => {
     it('should register a new user and return pending status', async () => {
-      if (mongoose.connection.readyState !== 1) return;
+      if (connection.readyState !== 1) return;
 
       const res = await request(app)
         .post('/v1/auth/register')
@@ -59,14 +60,14 @@ describe('Auth API — OTP Registration Flow', () => {
       expect(res.body.email).toBe(testUser.email);
 
       // Verify user is pending
-      const user = await User.findOne({ email: testUser.email });
+      const [user] = await db.select().from(users).where(eq(users.email, testUser.email));
       expect(user).toBeTruthy();
       expect(user?.status).toBe('pending');
       expect(user?.isEmailVerified).toBe(false);
     });
 
     it('should reject duplicate email registration', async () => {
-      if (mongoose.connection.readyState !== 1) return;
+      if (connection.readyState !== 1) return;
 
       // Register first time
       await request(app).post('/v1/auth/register').send(testUser);
@@ -81,7 +82,7 @@ describe('Auth API — OTP Registration Flow', () => {
     });
 
     it('should reject weak passwords', async () => {
-      if (mongoose.connection.readyState !== 1) return;
+      if (connection.readyState !== 1) return;
 
       const res = await request(app)
         .post('/v1/auth/register')
@@ -92,7 +93,7 @@ describe('Auth API — OTP Registration Flow', () => {
     });
 
     it('should reject mismatched passwords', async () => {
-      if (mongoose.connection.readyState !== 1) return;
+      if (connection.readyState !== 1) return;
 
       const res = await request(app)
         .post('/v1/auth/register')
@@ -106,7 +107,7 @@ describe('Auth API — OTP Registration Flow', () => {
   // ─────────── OTP Verification Tests ───────────
   describe('POST /v1/auth/verify-otp', () => {
     it('should reject invalid OTP', async () => {
-      if (mongoose.connection.readyState !== 1) return;
+      if (connection.readyState !== 1) return;
 
       // Register first
       await request(app).post('/v1/auth/register').send(testUser);
@@ -119,7 +120,7 @@ describe('Auth API — OTP Registration Flow', () => {
     });
 
     it('should reject expired OTP format', async () => {
-      if (mongoose.connection.readyState !== 1) return;
+      if (connection.readyState !== 1) return;
 
       const res = await request(app)
         .post('/v1/auth/verify-otp')
@@ -130,7 +131,7 @@ describe('Auth API — OTP Registration Flow', () => {
     });
 
     it('should reject non-6-digit OTP format', async () => {
-      if (mongoose.connection.readyState !== 1) return;
+      if (connection.readyState !== 1) return;
 
       const res = await request(app)
         .post('/v1/auth/verify-otp')
@@ -141,16 +142,13 @@ describe('Auth API — OTP Registration Flow', () => {
     });
 
     it('should accept correct OTP and activate user', async () => {
-      if (mongoose.connection.readyState !== 1) return;
+      if (connection.readyState !== 1) return;
 
       // Register
       await request(app).post('/v1/auth/register').send(testUser);
 
       // Get OTP from database (in real tests, mock email)
-      const otpDoc = await Otp.findOne({
-        email: testUser.email,
-        used: false,
-      }).sort({ createdAt: -1 });
+      const [otpDoc] = await db.select().from(otps).where(eq(otps.email, testUser.email));
 
       if (!otpDoc) {
         // Can't test without db access to get OTP
@@ -165,7 +163,7 @@ describe('Auth API — OTP Registration Flow', () => {
   // ─────────── Resend OTP Tests ───────────
   describe('POST /v1/auth/resend-otp', () => {
     it('should handle resend for registered user', async () => {
-      if (mongoose.connection.readyState !== 1) return;
+      if (connection.readyState !== 1) return;
 
       await request(app).post('/v1/auth/register').send(testUser);
 
@@ -178,7 +176,7 @@ describe('Auth API — OTP Registration Flow', () => {
     });
 
     it('should return generic message for unknown email (anti-enumeration)', async () => {
-      if (mongoose.connection.readyState !== 1) return;
+      if (connection.readyState !== 1) return;
 
       const res = await request(app)
         .post('/v1/auth/resend-otp')
@@ -192,7 +190,7 @@ describe('Auth API — OTP Registration Flow', () => {
   // ─────────── Forgot Password Tests ───────────
   describe('POST /v1/auth/forgot-password', () => {
     it('should return generic message regardless of email existence', async () => {
-      if (mongoose.connection.readyState !== 1) return;
+      if (connection.readyState !== 1) return;
 
       const res = await request(app)
         .post('/v1/auth/forgot-password')
@@ -206,7 +204,7 @@ describe('Auth API — OTP Registration Flow', () => {
   // ─────────── Login with Unverified Account ───────────
   describe('POST /v1/auth/login (unverified account)', () => {
     it('should return 403 for unverified accounts', async () => {
-      if (mongoose.connection.readyState !== 1) return;
+      if (connection.readyState !== 1) return;
 
       // Register but don't verify
       await request(app).post('/v1/auth/register').send(testUser);
@@ -224,7 +222,7 @@ describe('Auth API — OTP Registration Flow', () => {
   // ─────────── Validation Tests ───────────
   describe('Input Validation', () => {
     it('should reject registration without required fields', async () => {
-      if (mongoose.connection.readyState !== 1) return;
+      if (connection.readyState !== 1) return;
 
       const res = await request(app)
         .post('/v1/auth/register')
@@ -235,7 +233,7 @@ describe('Auth API — OTP Registration Flow', () => {
     });
 
     it('should reject invalid email format', async () => {
-      if (mongoose.connection.readyState !== 1) return;
+      if (connection.readyState !== 1) return;
 
       const res = await request(app)
         .post('/v1/auth/register')
@@ -246,7 +244,7 @@ describe('Auth API — OTP Registration Flow', () => {
     });
 
     it('should reject forgot-password without email', async () => {
-      if (mongoose.connection.readyState !== 1) return;
+      if (connection.readyState !== 1) return;
 
       const res = await request(app)
         .post('/v1/auth/forgot-password')
@@ -257,7 +255,7 @@ describe('Auth API — OTP Registration Flow', () => {
     });
 
     it('should reject verify-otp with invalid format', async () => {
-      if (mongoose.connection.readyState !== 1) return;
+      if (connection.readyState !== 1) return;
 
       const res = await request(app)
         .post('/v1/auth/verify-otp')

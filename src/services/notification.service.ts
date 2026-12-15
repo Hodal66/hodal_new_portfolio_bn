@@ -1,35 +1,28 @@
-import mongoose from 'mongoose';
-import Notification from '../models/notification.model';
+import { and, desc, eq } from 'drizzle-orm';
+import { db, notifications } from '../db';
+import { toDoc, toDocs } from '../db/serialize';
 import { emitNotification } from '../utils/socket';
 import logger from '../utils/logger';
 
 /**
- * Send a notification to a specific user
- * @param {string} userId - Recipient user ID
- * @param {string} title - Notification title
- * @param {string} message - Notification body
- * @param {string} type - Notification type (e.g., 'message', 'alert')
- * @param {object} metadata - Optional extra data
+ * Send a notification to a specific user (stored, then pushed in real time)
  */
 export const createNotification = async (
-  userId: string | mongoose.Types.ObjectId,
+  userId: string,
   title: string,
   message: string,
   type: 'message' | 'system' | 'alert' | 'update' = 'system',
   metadata?: any
 ) => {
   try {
-    const notification = await Notification.create({
-      recipient: userId,
-      title,
-      message,
-      type,
-      metadata,
-    });
+    const [notification] = await db
+      .insert(notifications)
+      .values({ recipient: String(userId), title, message, type, metadata })
+      .returning();
 
     // Real-time broadcast
-    emitNotification(userId.toString(), {
-      id: notification._id,
+    emitNotification(String(userId), {
+      id: notification.id,
       title,
       message,
       type,
@@ -37,7 +30,7 @@ export const createNotification = async (
       createdAt: notification.createdAt,
     });
 
-    return notification;
+    return toDoc(notification);
   } catch (error) {
     logger.error('Failed to create notification', { error, userId });
     return null;
@@ -48,16 +41,22 @@ export const createNotification = async (
  * Get unread notifications for a user
  */
 export const getUnreadNotifications = async (userId: string) => {
-  return Notification.find({ recipient: userId, isRead: false }).sort({ createdAt: -1 });
+  const rows = await db
+    .select()
+    .from(notifications)
+    .where(and(eq(notifications.recipient, userId), eq(notifications.isRead, false)))
+    .orderBy(desc(notifications.createdAt));
+  return toDocs(rows);
 };
 
 /**
  * Mark a notification as read
  */
 export const markAsRead = async (notificationId: string, userId: string) => {
-  return Notification.findOneAndUpdate(
-    { _id: notificationId, recipient: userId },
-    { isRead: true },
-    { new: true }
-  );
+  const [row] = await db
+    .update(notifications)
+    .set({ isRead: true })
+    .where(and(eq(notifications.id, notificationId), eq(notifications.recipient, userId)))
+    .returning();
+  return toDoc(row);
 };

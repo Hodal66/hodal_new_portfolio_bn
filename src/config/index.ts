@@ -8,7 +8,8 @@ const envVarsSchema = Joi.object()
   .keys({
     NODE_ENV: Joi.string().valid('production', 'development', 'test').required(),
     PORT: Joi.number().default(10000),
-    MONGODB_URI: Joi.string().required().description('MongoDB connection string'),
+    DATABASE_URL: Joi.string().description('Postgres connection string (set by the Neon integration)'),
+    POSTGRES_URL: Joi.string().description('Fallback Postgres connection string'),
     JWT_ACCESS_SECRET: Joi.string().required().description('JWT Access Secret'),
     JWT_REFRESH_SECRET: Joi.string().required().description('JWT Refresh Secret'),
     JWT_ACCESS_EXPIRATION_MINUTES: Joi.number().default(60),
@@ -25,10 +26,14 @@ const envVarsSchema = Joi.object()
     CLOUDINARY_CLOUD_NAME: Joi.string().required(),
     CLOUDINARY_API_KEY: Joi.string().required(),
     CLOUDINARY_API_SECRET: Joi.string().required(),
-    REDIS_URL: Joi.string().required().description('Redis URL for rate limiting and OTP storage'),
+    REDIS_URL: Joi.string().description('Redis URL for rate limiting, OTP storage and realtime fan-out'),
+    KV_URL: Joi.string().description('Redis URL set by the Upstash integration (used if REDIS_URL is missing)'),
     SENDGRID_DYNAMIC_TEMPLATE_ID: Joi.string().required().description('SendGrid Dynamic Template ID'),
-    FRONTEND_URL: Joi.string().default('https://hodal-new-portfolio.onrender.com'),
+    FRONTEND_URL: Joi.string().default('https://hodaltech.online'),
+    CORS_ORIGINS: Joi.string().allow('').default('').description('Extra comma-separated origins allowed to call the API'),
   })
+  .or('DATABASE_URL', 'POSTGRES_URL')
+  .or('REDIS_URL', 'KV_URL')
   .unknown();
 
 const { value: envVars, error } = envVarsSchema.prefs({ errors: { label: 'key' } }).validate(process.env);
@@ -44,12 +49,14 @@ export const config = {
   port: envVars.PORT,
   frontendUrl: envVars.FRONTEND_URL,
 
-  mongoose: {
-    url: envVars.MONGODB_URI,
-    options: {
-      serverSelectionTimeoutMS: 5000,
-    },
+  database: {
+    url: (envVars.DATABASE_URL || envVars.POSTGRES_URL) as string,
   },
+
+  corsOrigins: (envVars.CORS_ORIGINS as string)
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean),
 
   jwt: {
     secret: envVars.JWT_ACCESS_SECRET,
@@ -86,7 +93,7 @@ export const config = {
   },
 
   redis: {
-    url: envVars.REDIS_URL,
+    url: (envVars.REDIS_URL || envVars.KV_URL) as string,
   },
 
   otp: {

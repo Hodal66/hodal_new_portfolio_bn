@@ -1,9 +1,9 @@
-import User from '../models/user.model';
-import Project from '../models/project.model';
-import ActivityLog from '../models/activity.model';
-import File from '../models/file.model';
-import Subscription from '../models/subscription.model';
-import Notification from '../models/notification.model';
+import { and, desc, eq } from 'drizzle-orm';
+import { db, users, files, notifications } from '../db';
+import { toDoc, toDocs } from '../db/serialize';
+import { getUserById, updateUserById, deleteUserById, setUserFields } from '../services/user.service';
+import { listActivityLogs } from '../controllers/dashboard.controller';
+import { getStatsCounts } from '../services/stats.service';
 
 // Helper to assert authenticated admin context
 const requireAuth = (context: any) => {
@@ -18,90 +18,80 @@ const resolvers = {
   Query: {
     me: async (_: any, __: any, context: any) => {
       if (!context.user) return null;
-      return User.findById(context.user._id).lean();
+      return toDoc(await getUserById(context.user.id));
     },
     users: async (_: any, { page = 1, limit = 10 }: any, context: any) => {
       requireAdmin(context);
-      return User.find()
-        .skip((page - 1) * limit)
-        .limit(Math.min(limit, 100))
-        .sort({ createdAt: -1 })
-        .lean();
+      const size = Math.min(limit, 100);
+      const rows = await db
+        .select()
+        .from(users)
+        .orderBy(desc(users.createdAt))
+        .offset((page - 1) * size)
+        .limit(size);
+      return toDocs(rows);
     },
     stats: async (_: any, __: any, context: any) => {
       requireAdmin(context);
-      const [totalUsers, newUsersToday, totalProjects, subscriptionData, activeSubscriptions] =
-        await Promise.all([
-          User.countDocuments(),
-          User.countDocuments({ createdAt: { $gte: new Date(new Date().setHours(0, 0, 0, 0)) } }),
-          Project.countDocuments(),
-          Subscription.aggregate([
-            { $match: { status: 'active' } },
-            { $group: { _id: null, count: { $sum: 1 } } },
-          ]),
-          Subscription.countDocuments({ status: 'active' }),
-        ]);
-
+      const counts = await getStatsCounts();
       return {
-        totalUsers,
-        newUsersToday,
-        totalProjects,
+        totalUsers: counts.totalUsers,
+        newUsersToday: counts.newUsersToday,
+        totalProjects: counts.totalProjects,
         totalRevenue: 0, // Connect to real payment provider (e.g. Stripe) when available
-        activeSubscriptions,
+        activeSubscriptions: counts.activeSubscriptions,
       };
     },
     activityLogs: async (_: any, { limit = 20 }: any, context: any) => {
       requireAdmin(context);
-      return ActivityLog.find()
-        .populate('user', 'name email avatar')
-        .limit(Math.min(limit, 100))
-        .sort({ createdAt: -1 })
-        .lean();
+      return listActivityLogs(Math.min(limit, 100));
     },
     files: async (_: any, { category }: any, context: any) => {
       requireAuth(context);
-      const query: any = { isDeleted: false };
-      if (category) query.category = category;
+      const conditions = [eq(files.isDeleted, false)];
+      if (category) conditions.push(eq(files.category, category));
       // Non-admins see only their own files
       if (!context.user.roles?.includes('admin')) {
-        query.user = context.user._id;
+        conditions.push(eq(files.user, context.user.id));
       }
-      return File.find(query).sort({ createdAt: -1 }).lean();
+      const rows = await db.select().from(files).where(and(...conditions)).orderBy(desc(files.createdAt));
+      return toDocs(rows);
     },
     userById: async (_: any, { id }: any, context: any) => {
       requireAdmin(context);
-      return User.findById(id).lean();
+      return toDoc(await getUserById(id));
     },
   },
   Mutation: {
     updateProfile: async (_: any, { name, avatar }: any, context: any) => {
       requireAuth(context);
-      return User.findByIdAndUpdate(
-        context.user._id,
-        { ...(name ? { name } : {}), ...(avatar ? { avatar } : {}) },
-        { new: true }
-      ).lean();
+      return toDoc(
+        await updateUserById(context.user.id, { ...(name ? { name } : {}), ...(avatar ? { avatar } : {}) })
+      );
     },
     deleteUser: async (_: any, { id }: any, context: any) => {
       requireAdmin(context);
-      await User.findByIdAndDelete(id);
+      await deleteUserById(id);
       return true;
     },
     updateUserRole: async (_: any, { id, roles }: any, context: any) => {
       requireAdmin(context);
-      return User.findByIdAndUpdate(id, { roles }, { new: true }).lean();
+      return toDoc(await setUserFields(id, { roles }));
     },
     broadcastNotification: async (_: any, { message }: any, context: any) => {
       requireAdmin(context);
-      const users = await User.find({}, '_id').lean();
-      const notifications = users.map((u: any) => ({
-        user: u._id,
-        title: 'System Notification',
-        message,
-        type: 'broadcast',
-        isRead: false,
-      }));
-      await Notification.insertMany(notifications);
+      const all = await db.select({ id: users.id }).from(users);
+      if (all.length) {
+        await db.insert(notifications).values(
+          all.map((u) => ({
+            recipient: u.id,
+            title: 'System Notification',
+            message,
+            type: 'broadcast',
+            isRead: false,
+          }))
+        );
+      }
       return true;
     },
   },

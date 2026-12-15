@@ -1,18 +1,40 @@
+import type { Server as HttpServer } from 'http';
 import { Server } from 'socket.io';
-import { httpServer } from '../app';
+import { createAdapter } from '@socket.io/redis-adapter';
+import redis from './redis';
+import { isAllowedOrigin } from './origins';
 import logger from './logger';
 
 let io: Server;
 
-export const initSocket = () => {
+/**
+ * Attach Socket.IO to the HTTP server.
+ *
+ * On Vercel each function instance holds its own connections, so the Redis
+ * adapter is used to deliver room events (notifications, messages, calls,
+ * meeting signaling) to users connected to other instances. Clients must use
+ * the WebSocket transport (long-polling cannot stick to one instance).
+ */
+export const initSocket = (httpServer: HttpServer) => {
   if (io) return io;
 
   io = new Server(httpServer, {
     cors: {
-      origin: '*', // In production, replace with specific origins
+      origin: (origin, callback) => callback(null, !origin || isAllowedOrigin(origin)),
       methods: ['GET', 'POST'],
+      credentials: true,
     },
   });
+
+  try {
+    const pubClient = redis.duplicate();
+    const subClient = redis.duplicate();
+    pubClient.on('error', (err) => logger.error('Socket.IO Redis pub error', { error: err.message }));
+    subClient.on('error', (err) => logger.error('Socket.IO Redis sub error', { error: err.message }));
+    io.adapter(createAdapter(pubClient, subClient, { key: 'portfolio-socket' }));
+  } catch (err: any) {
+    logger.error('Socket.IO Redis adapter not enabled; events only reach this instance', { error: err.message });
+  }
 
   io.on('connection', (socket) => {
     logger.info(`Client connected to socket: ${socket.id}`);
